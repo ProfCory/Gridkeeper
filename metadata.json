@@ -1,0 +1,6 @@
+{
+  "name": "Gridkeeper",
+  "description": "Tactical 60x60 SVG battle board synced with a shared Google Drive JSON file for live solo tabletop and LLM Game Master play.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
