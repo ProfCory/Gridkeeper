@@ -174,7 +174,7 @@ body.player [data-gm]{display:none!important}
  </div>
  <aside id="panel">
   <div id="pTurn"><p class="muted">Turn order, token notes, map settings and save slots appear here once the page script runs.</p></div>
-  <div id="pSel"></div><div id="pDice"></div><div id="pAreas"></div><div id="pToks"></div><div id="pMap"></div><div id="pSave"></div><div id="pLLM"></div><div id="pLog"></div><div id="pHelp"></div>
+  <div id="pSel"></div><div id="pDice"></div><div id="pAreas"></div><div id="pToks"></div><div id="pMap"></div><div id="pSave"></div><div id="pSync"></div><div id="pLLM"></div><div id="pLog"></div><div id="pHelp"></div>
  </aside>
 </main>
 <div id="overlay" hidden><div class="dlg"><h3 id="dlgTitle">State</h3><textarea id="dlgText" spellcheck="false"></textarea><div class="row"><button id="dlgCopy" class="primary">Copy</button><button id="dlgLoad" class="primary">Load this state</button><button id="dlgClose">Close</button></div></div></div>
@@ -395,7 +395,7 @@ function wrap(text,maxW){const out=[];String(text).split('\n').forEach(par=>{let
 /* ---------- state changes ---------- */
 let saveT=0;
 function save(){clearTimeout(saveT);saveT=setTimeout(saveNow,200);}
-function saveNow(){clearTimeout(saveT);if(!store.set(LS_CUR,JSON.stringify(S)))toast('Browser storage is full or blocked. Use Copy state as text to keep this map.');}
+function saveNow(){clearTimeout(saveT);if(!store.set(LS_CUR,JSON.stringify(S)))toast('Browser storage is full or blocked. Use Copy state as text to keep this map.');try{syncSchedulePush();}catch(_){}}
 function act(msg){S.lastAction=Date.now();if(msg){S.log.push({t:Date.now(),m:msg});if(S.log.length>80)S.log.splice(0,S.log.length-80);}ui.visDirty=true;checkpoint();save();renderPanel();updateChrome();draw();}
 let toastT=0;
 function toast(m){const el=$('#toast');el.textContent=m;el.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>el.classList.remove('show'),2800);}
@@ -681,7 +681,7 @@ function saveHTML(){
   <span class="muted">Autosaves in this browser after every move. Open this page in a second tab and switch it to Player view: both tabs stay in sync, so one can face the table. Copy state as text works for play-by-post or pasting to an LLM GM.</span>`);
 }
 function logHTML(){const items=S.log.slice(-20).reverse().map(l=>`<li><time>${new Date(l.t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</time>${esc(l.m)}</li>`).join('');return sec('log','Move log',`<ul class="log">${items||'<li class="muted">Nothing yet.</li>'}</ul><div class="row"><button data-act="copyLog">Copy log</button></div>`);}
-const PARTS=[['pTurn',turnHTML],['pSel',selHTML],['pDice',diceHTML],['pAreas',areasHTML],['pToks',toksHTML],['pMap',mapHTML],['pSave',saveHTML],['pLLM',llmHTML],['pLog',logHTML],['pHelp',helpHTML]];
+const PARTS=[['pTurn',turnHTML],['pSel',selHTML],['pDice',diceHTML],['pAreas',areasHTML],['pToks',toksHTML],['pMap',mapHTML],['pSave',saveHTML],['pSync',syncHTML],['pLLM',llmHTML],['pLog',logHTML],['pHelp',helpHTML]];
 function renderPanel(){
  const ae=document.activeElement;const typing=ae&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName)&&ae.type!=='checkbox'&&ae.type!=='file'&&ae.type!=='range';
  for(const[id,fn]of PARTS){const el=document.getElementById(id);if(typing&&el.contains(ae))continue;el.innerHTML=fn();}
@@ -962,6 +962,7 @@ reveal <range|all> | hide <range|all>   fog for players on the current level
 area circle|cone|line|square <ft> <cell> [toward <cell>] [width <ft>] [label words]
 ping <cell>`;
 const LLM_PROMPT=`You are the GM for a game played on a shared battle board. I will paste board reports. To change the board, reply with board commands inside a code block, one per line, using the command list below. Narrate outside the code block.
+If you can edit the board's Google Drive sync file instead, put the same commands in its "inbox" field (one per line, as a JSON string with \\n between lines) and save the file. The board runs them within a few seconds, clears inbox and writes the results to "outbox". Read "state" or "outbox" in that file to see the board.
 
 `;
 function tokenize(line){const out=[];line.replace(/"([^"]*)"|(\S+)/g,(m,q,w)=>{out.push(q!=null?q:w);return'';});return out;}
@@ -1124,6 +1125,131 @@ function updateChrome(){
 window.addEventListener('storage',e=>{if(e.key!==LS_CUR||!e.newValue)return;try{S=normalize(JSON.parse(e.newValue));}catch(_){return;}resetUndoBase();afterExternalLoad();if(S.ping&&S.ping.t>ui.lastPing&&Date.now()-S.ping.t<6000){ui.lastPing=S.ping.t;toast(`Ping at ${lab(S.ping.c,S.ping.r)}${S.ping.z!==ui.z?`, level ${S.ping.z} ft`:''}.`);draw();}});
 window.addEventListener('beforeunload',()=>{if(saveT)saveNow();});
 try{matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{hatch=null;draw();});}catch(_){}
+
+/* ---------- Google Drive sync ---------- */
+const LS_SYNC='bb.sync.v1';
+const DEF_CLIENT='530973793467-uf7uu5m6egdq38q5k08g9enhufslloe3.apps.googleusercontent.com';
+const DRV='https://www.googleapis.com/drive/v3/files/',DRVUP='https://www.googleapis.com/upload/drive/v3/files';
+const SYNC_HELP='Battle Board sync file. The board saves its whole state here and checks this file for changes. To change the board from outside (for example an LLM GM): put board commands in "inbox", one per line (same commands as the board\'s LLM GM tools, such as "move Goblin F7" or "hp Aria -6"); the board runs them, clears inbox and writes the results to "outbox". You can also edit "state" directly. Keep the JSON valid.';
+const sync={cfg:(()=>{try{return JSON.parse(store.get(LS_SYNC)||'{}')||{};}catch(_){return{};}})(),token:null,tokenExp:0,version:null,rev:0,busy:false,status:'',pushT:0,lastPoll:0,dirty:false,applying:false,outbox:''};
+if(sync.cfg.every==null)sync.cfg.every=10;if(sync.cfg.auto==null)sync.cfg.auto=true;
+function saveSyncCfg(){store.set(LS_SYNC,JSON.stringify(sync.cfg));}
+function syncStatus(m){sync.status=m;const el=document.getElementById('syncStatus');if(el)el.textContent=m;}
+const syncOn=()=>!!(sync.cfg.fileId&&sync.token&&Date.now()<sync.tokenExp-30000);
+let gisP=null;
+function loadGis(){if(window.google&&google.accounts&&google.accounts.oauth2)return Promise.resolve();if(gisP)return gisP;gisP=new Promise((res,rej)=>{const s=document.createElement('script');s.src='https://accounts.google.com/gsi/client';s.async=true;s.onload=()=>res();s.onerror=()=>{gisP=null;rej(new Error('Could not load Google sign-in. Drive sync works when the board is opened from a normal web address, such as GitHub Pages.'));};document.head.appendChild(s);});return gisP;}
+async function getToken(interactive){
+ if(sync.token&&Date.now()<sync.tokenExp-30000)return sync.token;
+ if(!interactive)throw new Error('signin');
+ await loadGis();
+ const cid=String(sync.cfg.clientId||DEF_CLIENT).trim();
+ return new Promise((res,rej)=>{
+  const tc=google.accounts.oauth2.initTokenClient({client_id:cid,scope:'https://www.googleapis.com/auth/drive',
+   callback:r=>{if(r.error){rej(new Error(r.error_description||r.error));return;}sync.token=r.access_token;sync.tokenExp=Date.now()+(+r.expires_in||3600)*1000;res(sync.token);},
+   error_callback:e=>rej(new Error((e&&(e.message||e.type))||'Google sign-in was closed.'))});
+  tc.requestAccessToken({prompt:''});
+ });
+}
+async function dfetch(url,opt={}){
+ const t=await getToken(false);
+ const r=await fetch(url,Object.assign({},opt,{headers:Object.assign({Authorization:'Bearer '+t},opt.headers||{})}));
+ if(r.status===401){sync.token=null;throw new Error('signin');}
+ if(!r.ok){let m='';try{m=(await r.json()).error.message;}catch(_){}throw new Error(`Drive said ${r.status}${m?': '+m:''}`);}
+ return r;
+}
+async function driveMeta(id){return(await dfetch(DRV+encodeURIComponent(id)+'?fields=id,name,version,modifiedTime,mimeType&supportsAllDrives=true')).json();}
+async function driveRead(id,mime){const u=mime==='application/vnd.google-apps.document'?DRV+encodeURIComponent(id)+'/export?mimeType=text/plain':DRV+encodeURIComponent(id)+'?alt=media&supportsAllDrives=true';return(await dfetch(u)).text();}
+async function driveWrite(id,text){return(await dfetch(DRVUP+'/'+encodeURIComponent(id)+'?uploadType=media&fields=id,version,modifiedTime&supportsAllDrives=true',{method:'PATCH',headers:{'Content-Type':'application/json'},body:text})).json();}
+async function driveCreate(name,text){const b='bb'+Date.now();const body=`--${b}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({name,mimeType:'application/json'})}\r\n--${b}\r\nContent-Type: application/json\r\n\r\n${text}\r\n--${b}--`;return(await dfetch(DRVUP+'?uploadType=multipart&fields=id,name,version',{method:'POST',headers:{'Content-Type':'multipart/related; boundary='+b},body})).json();}
+function extractFileId(s){s=String(s||'').trim();let m=s.match(/\/d\/([a-zA-Z0-9_-]{10,})/)||s.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);if(m)return m[1];return /^[a-zA-Z0-9_-]{10,}$/.test(s)?s:null;}
+function stateNoBg(){const bg=S.bg;S.bg=null;const o=JSON.parse(JSON.stringify(S));S.bg=bg;return o;}
+function syncDoc(){return{bbSync:1,help:SYNC_HELP,rev:sync.rev,by:'board',updated:new Date().toISOString(),inbox:'',outbox:sync.outbox||'',state:stateNoBg()};}
+function syncErr(e){
+ const m=(e&&e.message)||String(e);
+ if(m==='signin'){syncStatus('Google sign-in expired. Press Sign in & link to carry on syncing.');}
+ else if(/origin|idpiframe|invalid_client|redirect_uri/i.test(m))syncStatus('Google refused this page: '+m+'. The Google client ID must list this page\'s address under Authorized JavaScript origins.');
+ else syncStatus(m);
+ renderPanel();
+}
+// pull: returns true if the file needs a push afterwards
+async function syncPull(force){
+ const id=sync.cfg.fileId;const m=await driveMeta(id);
+ if(!force&&m.version===sync.version)return false;
+ sync.badJson=false;const txt=await driveRead(id,m.mimeType);sync.version=m.version;sync.cfg.fileName=m.name;saveSyncCfg();
+ let o={};if(txt.trim()){try{o=JSON.parse(txt);}catch(_){sync.badJson=true;syncStatus(`"${m.name}" isn't valid JSON right now. Fix it or press Sync now to overwrite it with the board.`);return false;}}
+ const doc=o.bbSync?o:(o.grid&&o.tokens?{state:o,inbox:''}:{state:null,inbox:o.inbox||''});
+ let needPush=!doc.state;
+ if(doc.state){
+  let ns;try{ns=normalize(doc.state);}catch(_){syncStatus('The state in the Drive file could not be read.');return false;}
+  const bg=S.bg;ns.bg=null;const remote=JSON.stringify(ns),local=JSON.stringify(stateNoBg());
+  if(remote!==local){sync.applying=true;try{ns.bg=bg;S=ns;checkpoint();saveNow();afterExternalLoad();}finally{sync.applying=false;}if(!force)toast('Board updated from Drive.');}
+  sync.rev=Math.max(sync.rev,+doc.rev||0);
+ }
+ if(String(doc.inbox||'').trim()){sync.applying=true;try{const out=runCommands(doc.inbox);sync.outbox=`[${new Date().toLocaleString()}]\n${out}`;ui.cmdOut=out;}finally{sync.applying=false;}toast('Ran board commands from the Drive file.');needPush=true;}
+ return needPush;
+}
+async function syncPush(){
+ if(!syncOn())return;
+ if(sync.busy){clearTimeout(sync.pushT);sync.pushT=setTimeout(syncPush,800);return;}
+ sync.busy=true;
+ try{
+  const m=await driveMeta(sync.cfg.fileId);
+  if(sync.version&&m.version!==sync.version){const before=sync.dirty;await syncPull(false);if(before)toast('Drive had newer changes, so the board took them first.');}
+  sync.rev++;const r=await driveWrite(sync.cfg.fileId,JSON.stringify(syncDoc(),null,1));
+  sync.version=r.version;sync.dirty=false;syncStatus(`Synced with "${sync.cfg.fileName||'Drive file'}" at ${new Date().toLocaleTimeString()}.`);
+ }catch(e){syncErr(e);}finally{sync.busy=false;}
+}
+function syncSchedulePush(){if(sync.applying||!syncOn())return;sync.dirty=true;clearTimeout(sync.pushT);sync.pushT=setTimeout(syncPush,1500);}
+async function syncCycle(force){
+ if(!syncOn()||sync.busy)return;sync.busy=true;let push=false;
+ try{push=await syncPull(force);if(!push&&!sync.dirty&&!sync.badJson)syncStatus(`Synced with "${sync.cfg.fileName||'Drive file'}" at ${new Date().toLocaleTimeString()}.`);}
+ catch(e){syncErr(e);}finally{sync.busy=false;}
+ if(push||sync.dirty)syncPush();
+}
+setInterval(()=>{if(!sync.cfg.auto||!syncOn()||sync.busy||document.hidden)return;if(Date.now()-sync.lastPoll<Math.max(5,+sync.cfg.every||10)*1000)return;sync.lastPoll=Date.now();syncCycle(false);},1000);
+setInterval(()=>{if(sync.cfg.fileId&&sync.token&&Date.now()>=sync.tokenExp-30000){sync.token=null;syncStatus('Google sign-in expired. Press Sign in & link to carry on syncing.');renderPanel();}},15000);
+async function syncLink(id){
+ sync.cfg.fileId=id;sync.version=null;sync.rev=0;saveSyncCfg();
+ const m=await driveMeta(id);sync.cfg.fileName=m.name;saveSyncCfg();
+ syncStatus(`Linked to "${m.name}".`);
+ const push=await syncPull(true);if(push)await syncPush();else if(!sync.badJson)syncStatus(`Linked to "${m.name}". The board now matches the file.`);
+ renderPanel();
+}
+function syncHTML(){
+ if(ui.view==='player'&&!sync.cfg.fileId)return'';
+ const linked=!!sync.cfg.fileId,on=syncOn();
+ return sec('sync',`Google Drive sync${on?' · on':linked?' · paused':''}`,`
+  <span class="muted">Links this board to a JSON file in your Google Drive. Every change is saved there, and the board checks the file for outside changes. An LLM GM with Drive access can put board commands in the file's "inbox" and the board runs them.</span>
+  <label>Drive file link or ID<input id="syncFile" value="${esc(sync.cfg.fileId||'')}" placeholder="https://drive.google.com/file/d/…"></label>
+  ${linked?`<span class="muted">Linked: <b>${esc(sync.cfg.fileName||sync.cfg.fileId)}</b></span>`:''}
+  <div class="row"><button class="primary" data-act="syncConnect">${on?'Link this file':'Sign in &amp; link'}</button><button data-act="syncCreate" title="Make a new sync file in your Drive">New sync file</button>${linked?`<button data-act="syncNow" ${on?'':'disabled'}>Sync now</button><button data-act="syncUnlink">Unlink</button>`:''}</div>
+  <div class="grid2"><label>Check every (seconds)<input type="number" min="5" data-sync="every" value="${+sync.cfg.every||10}"></label><label class="chk" style="align-self:end"><input type="checkbox" data-sync="auto" ${sync.cfg.auto!==false?'checked':''}> Check automatically</label></div>
+  <label>Google client ID<input data-sync="clientId" value="${esc(sync.cfg.clientId||'')}" placeholder="Gridkeeper's client (default)"></label>
+  <span class="muted">Sign-in uses a Google OAuth client. Its Authorized JavaScript origins must include the address this page runs on, for example https://profcory.github.io. Background images stay local and are not synced.</span>
+  <div id="syncStatus" class="muted">${esc(sync.status||(linked?'Not signed in this session.':'Not linked.'))}</div>`);
+}
+Object.assign(A,{
+ async syncConnect(){
+  const raw=($('#syncFile')||{}).value||'';const id=raw.trim()?extractFileId(raw):null;
+  if(raw.trim()&&!id){syncStatus('That does not look like a Drive file link or ID.');return;}
+  try{syncStatus('Signing in to Google…');await getToken(true);
+   if(id)await syncLink(id);else if(sync.cfg.fileId)await syncLink(sync.cfg.fileId);else{syncStatus('Signed in. Paste a sync file link, or press New sync file.');renderPanel();}
+  }catch(e){syncErr(e);}
+ },
+ async syncCreate(){
+  try{syncStatus('Signing in to Google…');await getToken(true);syncStatus('Creating the file…');
+   sync.rev=1;const f=await driveCreate(`Battle Board sync - ${S.name||'map'}.json`,JSON.stringify(syncDoc(),null,1));
+   sync.cfg.fileId=f.id;sync.cfg.fileName=f.name;sync.version=f.version;saveSyncCfg();
+   syncStatus(`Created "${f.name}" in your Drive and linked it.`);renderPanel();toast('Sync file created in your Drive.');
+  }catch(e){syncErr(e);}
+ },
+ syncNow(){if(sync.badJson){sync.badJson=false;syncPush();}else syncCycle(false);},
+ syncUnlink(){sync.cfg.fileId='';sync.cfg.fileName='';sync.version=null;saveSyncCfg();syncStatus('Unlinked. The board keeps its own copy.');renderPanel();}
+});
+P.addEventListener('change',e=>{const k=e.target.dataset&&e.target.dataset.sync;if(!k)return;if(k==='auto')sync.cfg.auto=e.target.checked;else if(k==='every')sync.cfg.every=Math.max(5,+e.target.value||10);else if(k==='clientId')sync.cfg.clientId=e.target.value.trim();saveSyncCfg();});
+if(sync.cfg.fileId)loadGis().catch(()=>{});
+P.addEventListener('toggle',e=>{const d=e.target;if(d&&d.dataset&&d.dataset.sec==='sync'&&d.open)loadGis().catch(()=>{});},true);
+
 
 /* ---------- start ---------- */
 const pv=$('#preview');if(pv)pv.remove();
